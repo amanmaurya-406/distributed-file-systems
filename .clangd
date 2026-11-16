@@ -1,0 +1,13 @@
+CompileFlags:
+  Add:
+    - -Wall
+    - -Wextra
+    - -Wpedantic
+    - -I/home/theblack/college/sem7/dfs/include
+
+Diagnostics:
+  UnusedIncludes: Strict
+  MissingIncludes: None
+
+Index:
+  Background: Build

@@ -1,0 +1,6 @@
+assets/
+bin/
+build/
+metadata.db
+storage/
+test-files/
