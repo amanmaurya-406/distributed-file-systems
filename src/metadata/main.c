@@ -11,17 +11,18 @@
 #include <time.h>
 #include <unistd.h>
 
+#include "darray.h"
 #include "database.h"
 #include "metadata.h"
-#include "utils.h"
+#include "net.h"
 
-static void  list_nodes(void);
-static void  user_request(sqlite3 *, int, char *, UploadContext *);
-static void  datanode_register(sqlite3 *, int, char *);
-static int   datanode_heartbeat(sqlite3 *, int, char *);
-static void  usage(const char *);
-static void* client_handler(void *);
-static void* monitor_activity(void *);
+static void  list_nodes(sqlite3* db);
+static void  user_request(sqlite3*, int, char*, UploadContext*);
+static void  register_datanode(sqlite3*, int, char*);
+static int   update_heartbeat(sqlite3*, int, int);
+static void  usage(const char*);
+static void* client_handler(void*);
+static void* monitor_activity(void*);
 
 typedef struct {
     int      client_fd;
@@ -38,7 +39,6 @@ int main(int argc, char **argv)
 
     // Parse arguments
     for (int i = 1; i < argc; i++) {
-
         if (strcmp(argv[i], "-h") == 0) {
             usage(argv[0]);
             return EXIT_SUCCESS;
@@ -59,7 +59,7 @@ int main(int argc, char **argv)
             long value = strtol(argv[++i], &end, 10);
 
             if (*end != '\0' || value < 1 || value > UINT16_MAX) {
-                fprintf(stderr, "Invalid port number\n");
+                fprintf(stderr, "[META] Invalid port number\n");
                 return EXIT_FAILURE;
             }
 
@@ -71,24 +71,19 @@ int main(int argc, char **argv)
         }
     }
 
+
     // Load database
     sqlite3* db = setup_db(database);
     if (!db) { return EXIT_FAILURE; }
 
-    // Fetch available nodes
-    int status = fetch_nodes(db);
-    if (status == -1) {
-        fprintf(stderr, "Failed to fetch storage nodes\n");
-        sqlite3_close(db);
-        return EXIT_FAILURE;
-    }
 
     // List all nodes (active/inactive)
     if (list_mode) {
-        list_nodes();
+        list_nodes(db);
         sqlite3_close(db);
         return EXIT_SUCCESS;
     }
+
 
     // Start metadata server
     int server_fd = listen_on(port);
@@ -99,19 +94,20 @@ int main(int argc, char **argv)
 
     printf("Metadata server listening on %d\n", port);
 
+
     // Periodically monitor `storage node` is active or not
     pthread_t monitor_thread;
 
     int rc = pthread_create(&monitor_thread, NULL, monitor_activity, db);
     if (rc != 0) {
-        fprintf(stderr, "Failed to create monitor thread: %s\n", strerror(rc));
-
+        fprintf(stderr, "[META] Failed to create monitor thread: %s\n", strerror(rc));
         close(server_fd);
         sqlite3_close(db);
         return EXIT_FAILURE;
     }
 
     pthread_detach(monitor_thread);
+
 
     // Accept requests from multiple clients
     for (;;) {
@@ -135,7 +131,7 @@ int main(int argc, char **argv)
 
         rc = pthread_create(&client_thread, NULL, client_handler, args);
         if (rc != 0) {
-            fprintf(stderr, "Failed to create client thread: %s\n", strerror(rc));
+            fprintf(stderr, "[META] Failed to create client thread: %s\n", strerror(rc));
 
             close(client_fd);
             free(args);
@@ -145,6 +141,7 @@ int main(int argc, char **argv)
         pthread_detach(client_thread);
     }
 
+
     // Unreachable during normal server operation
     close(server_fd);
     sqlite3_close(db);
@@ -152,66 +149,40 @@ int main(int argc, char **argv)
     return EXIT_SUCCESS;
 }
 
-static void list_nodes(void)
+static void list_nodes(sqlite3* db)
 {
+    Node* nodes = fetch_nodes(db, All);
+    if (nodes == NULL) {
+        fprintf(stderr, "[META] Failed to fetch storage nodes\n");
+        return;
+    }
+
     printf("╭──────────────────┬────────┬──────────╮\n");
     printf("│        IP        │  Port  │  Status  │\n");
     printf("╞══════════════════╪════════╪══════════╡\n");
 
-    for (int i = 0; i < node_count; i++) {
+    for (int i = 0; i < arr_len(nodes); i++) {
         printf("│ %15s │ %4hu │ %8s │\n",
-               nodes[i].host.ip,
-               nodes[i].host.port,
+               nodes[i].ip,
+               nodes[i].port,
                (nodes[i].is_active == 1) ? "Active" : "Inactive");
     }
 
     printf("╰──────────────────┴────────┴──────────╯\n");
+
+    arr_free(nodes);
 }
 
 static void *monitor_activity(void *arg)
 {
     sqlite3 *db = (sqlite3 *)arg;
 
-    // FIXME: Move this database operation into `database.c`
-    const char *sql =
-        "UPDATE nodes "
-        "SET is_active = 0 "
-        "WHERE is_active = 1 "
-        "AND (? - last_heartbeat) > 15 "
-        "RETURNING id;";
-
     while (1) {
         sleep(5);
 
-        pthread_mutex_lock(&db_mutex);
-
-        sqlite3_stmt *stmt = prepare_stmts(db, sql);
-
-        if (!stmt) {
-            pthread_mutex_unlock(&db_mutex);
-            continue;
+        if (deactivate_inactive_nodes(db) == -1) {
+            fprintf(stderr, "[META] Failed to monitor node activity\n");
         }
-
-        sqlite3_bind_int64(stmt, 1, time(NULL));
-
-        int rc;
-
-        while ((rc = sqlite3_step(stmt)) == SQLITE_ROW) {
-            int node_id = sqlite3_column_int(stmt, 0);
-            int idx     = find_node(node_id);
-
-            if (idx != -1) {
-                nodes[idx].is_active = 0;
-            }
-        }
-
-        if (rc != SQLITE_DONE) {
-            fprintf(stderr, "Activity monitoring failed: %s\n", sqlite3_errmsg(db));
-        }
-
-        sqlite3_finalize(stmt);
-
-        pthread_mutex_unlock(&db_mutex);
     }
 
     return NULL;
@@ -230,7 +201,7 @@ static int get_peer_host(int fd, char *host, size_t size)
                        NI_NUMERICHOST);
 }
 
-static void datanode_register(sqlite3 *db, int client_fd, char *request)
+static void register_datanode(sqlite3 *db, int client_fd, char *request)
 {
     uint16_t port;
 
@@ -258,21 +229,14 @@ static void datanode_register(sqlite3 *db, int client_fd, char *request)
     char response[MAX_LINE_LEN];
     snprintf(response, MAX_LINE_LEN, "REGISTER_OK %d", id);
 
+    printf("[DATANODE ⬆] %s\n", response);
     if (send_line(client_fd, response) != 0) {
         fprintf(stderr, "[DATANODE] failed to send response\n");
     }
 }
 
-static int datanode_heartbeat(sqlite3 *db, int client_fd, char *request)
+static int update_heartbeat(sqlite3 *db, int client_fd, int node_id)
 {
-    int node_id = -1;
-
-    if (sscanf(request, "HEARTBEAT %d", &node_id) != 1) {
-        fprintf(stderr, "[DATANODE] ERR invalid request: %s\n", request);
-        send_line(client_fd, "ERR invalid-request");
-        return -1;
-    }
-
     int rc = update_node(db, node_id, 1);
     if (rc != 0) {
         send_line(client_fd, "ERR failed-to-update-heartbeat");
@@ -335,25 +299,35 @@ static void *client_handler(void *arg)
 
     // Receive the first request
     if (recv_line(client_fd, request, sizeof request) < 0) {
-        fprintf(stderr, "[META] Request receiving failed\n");
+        fprintf(stderr, "[META] Failed to receive request\n");
         close(client_fd);
         return NULL;
     }
 
     // DataNode registration: one request per connection
     if (strncmp(request, "REGISTER ", 9) == 0) {
-        printf("[DATANODE] %s\n", request);
-        datanode_register(db, client_fd, request);
+        printf("[DATANODE ⬇] %s\n", request);
+        register_datanode(db, client_fd, request);
         close(client_fd);
     }
 
     // DataNode heartbeat: persistent connection
     else if (strncmp(request, "HEARTBEAT ", 10) == 0) {
+        printf("[DATANODE ⬇] %s\n", request);
         printf("[DATANODE] Heartbeat connection established\n");
 
+        int node_id = -1;
+
         while (1) {
+            // Extract `node_id`
+            if (sscanf(request, "HEARTBEAT %d", &node_id) != 1) {
+                fprintf(stderr, "[DATANODE] ERR invalid request: %s\n", request);
+                send_line(client_fd, "ERR invalid-request");
+                break;
+            }
+
             // Process heartbeat
-            if (datanode_heartbeat(db, client_fd, request) != 0) {
+            if (update_heartbeat(db, client_fd, node_id) < 0) {
                 break;
             }
 
@@ -369,16 +343,18 @@ static void *client_handler(void *arg)
             }
         }
 
-        printf("[DATANODE] Heartbeat connection closed\n");
+        Node* node = fetch_node(db, node_id);
+        printf("[DATANODE] Node %s:%d is dead\n", node->ip, node->port);
+
+        free(node);
     }
 
     // User request: one operation per connection
     else {
-        printf("[CLIENT] %s\n", request);
-
         UploadContext upload = {0};
 
         do {
+            printf("[CLIENT ⬇] %s\n", request);
             user_request(db, client_fd, request, &upload);
 
             if (recv_line(client_fd, request, sizeof request) < 0) {

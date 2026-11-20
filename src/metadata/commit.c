@@ -1,9 +1,11 @@
 #include <sqlite3.h>
 #include <stdio.h>
 #include <string.h>
+
+#include "darray.h"
 #include "database.h"
 #include "metadata.h"
-#include "utils.h"
+#include "net.h"
 
 int metadata_commit(sqlite3 *db, int fd, char *request, UploadContext* upload)
 {
@@ -48,10 +50,14 @@ int metadata_commit(sqlite3 *db, int fd, char *request, UploadContext* upload)
         rc = insert_chunk(db, file_id, node_id, i, upload->chunk_sizes[i]);
         if (rc == -1) {
             send_line(fd, "ERR file-commit-failed-partially");
+            arr_free(upload->locations);
             return -1;
         }
     }
 
+    arr_free(upload->locations);
     send_line(fd, "COMMIT_OK");
+    printf("[CLIENT ⬆] COMMIT_OK\n");
+
     return 0;
 }

@@ -1,4 +1,5 @@
 #define _POSIX_C_SOURCE 200809L
+
 #include <pthread.h>
 #include <sqlite3.h>
 #include <stdint.h>
@@ -6,11 +7,11 @@
 #include <stdlib.h>
 #include <string.h>
 #include <time.h>
-#include "database.h"
-#include "utils.h"
 
-int             node_count = 0;
-NodeInfo        nodes[MAX_NODES];
+#include "darray.h"
+#include "database.h"
+#include "net.h"
+
 pthread_mutex_t db_mutex = PTHREAD_MUTEX_INITIALIZER;
 
 sqlite3 *setup_db(const char *database)
@@ -19,14 +20,14 @@ sqlite3 *setup_db(const char *database)
 
     int rc = sqlite3_open(database, &db);
     if (rc != SQLITE_OK) {
-        fprintf(stderr, "Cannot open database: %s\n", sqlite3_errmsg(db));
+        fprintf(stderr, "[DATABASE] Unable to open '%s': %s\n", database, sqlite3_errmsg(db));
         sqlite3_close(db);
         return NULL;
     }
 
     rc = sqlite3_exec(db, "PRAGMA foreign_keys = ON;", NULL, NULL, NULL);
     if (rc != SQLITE_OK) {
-        fprintf(stderr, "Cannot enable foreign keys: %s\n", sqlite3_errmsg(db));
+        fprintf(stderr, "[DATABASE] Cannot enable foreign keys: %s\n", sqlite3_errmsg(db));
         sqlite3_close(db);
         return NULL;
     }
@@ -40,7 +41,7 @@ sqlite3_stmt *prepare_stmts(sqlite3 *db, const char *query)
 
     int rc = sqlite3_prepare_v2(db, query, -1, &stmt, NULL);
     if (rc != SQLITE_OK) {
-        fprintf(stderr, "SQLite error: %s (code: %d, extended: %d)\n", sqlite3_errmsg(db),
+        fprintf(stderr, "[DATABASE] SQLite error: %s (code: %d, extended: %d)\n", sqlite3_errmsg(db),
                 rc, sqlite3_extended_errcode(db));
         return NULL;
     }
@@ -54,8 +55,7 @@ sqlite3_stmt *prepare_stmts(sqlite3 *db, const char *query)
 
 int fetch_nodeid(sqlite3 *db, const char *ip, uint16_t port)
 {
-    char select_sql[SQL_QUERY_SIZE] = "SELECT id FROM nodes "
-                                      "WHERE ip = ? AND port = ?";
+    const char* select_sql = "SELECT id FROM nodes WHERE ip = ? AND port = ?";
 
     sqlite3_stmt *stmt = prepare_stmts(db, select_sql);
     if (!stmt) { return -1; }
@@ -72,29 +72,25 @@ int fetch_nodeid(sqlite3 *db, const char *ip, uint16_t port)
     return node_id;
 }
 
-Node* fetch_nodeinfo(sqlite3* db, int node_id)
+Node* fetch_node(sqlite3* db, int node_id)
 {
-    Node* node = malloc(sizeof(Node));
-    if (!node) {
-        perror("malloc");
-        return NULL;
-    }
-
-    const char select_sql[SQL_QUERY_SIZE] = "SELECT ip, port FROM nodes WHERE id = ?;";
+    const char* select_sql = "SELECT ip, port FROM nodes WHERE id = ?;";
 
     sqlite3_stmt* stmt = prepare_stmts(db, select_sql);
-    if (!stmt) {
-        free(node);
-        return NULL;
-    }
+    if (!stmt) { return NULL; }
 
     sqlite3_bind_int(stmt, 1, node_id);
 
     int rc = sqlite3_step(stmt);
     if (rc != SQLITE_ROW) {
-        fprintf(stderr, "ERR no records found\n");
+        // No records found
         sqlite3_finalize(stmt);
-        free(node);
+        return NULL;
+    }
+
+    Node* node = malloc(sizeof(Node));
+    if (!node) {
+        perror("malloc");
         return NULL;
     }
 
@@ -105,49 +101,52 @@ Node* fetch_nodeinfo(sqlite3* db, int node_id)
     return node;
 }
 
-int fetch_nodes(sqlite3 *db)
+Node* fetch_nodes(sqlite3 *db, int status)
 {
-    const char *select_sql = "SELECT id, ip, port, is_active, last_heartbeat "
-                             "FROM nodes;";
+    char select_sql[SQL_QUERY_SIZE] =
+        "SELECT ip, port, is_active "
+        "FROM nodes";
+
+    if (status != All) {
+        strcat(select_sql, " WHERE is_active = ?;");
+    }
 
     sqlite3_stmt *stmt = prepare_stmts(db, select_sql);
-    if (!stmt) { return -1; }
+    if (!stmt) { return NULL; }
 
+    if (status != All) {
+        sqlite3_bind_int(stmt, 1, status);
+    }
+
+    Node* nodes = NULL;
     int rc;
 
     while ((rc = sqlite3_step(stmt)) == SQLITE_ROW) {
-        if (node_count >= MAX_NODES) {
-            fprintf(stderr, "Maximum node capacity reached\n");
-            sqlite3_finalize(stmt);
-            return -1;
-        }
-
-        nodes[node_count].id = sqlite3_column_int(stmt, 0);
-        uint16_t port = (uint16_t)sqlite3_column_int(stmt, 2);
-
-        const char *ip = (const char *)sqlite3_column_text(stmt, 1);
+        const char *ip = (const char *)sqlite3_column_text(stmt, 0);
         if (!ip) {
-            fprintf(stderr, "Invalid ip in database\n");
+            fprintf(stderr, "[DATABASE] Failed to fetch IP\n");
             sqlite3_finalize(stmt);
-            return -1;
+            arr_free(nodes);
+            return NULL;
         }
 
-        strcpy(nodes[node_count].host.ip, ip);
-        nodes[node_count].host.port = port;
-        nodes[node_count].is_active      = sqlite3_column_int(stmt, 3);
-        nodes[node_count].last_heartbeat = sqlite3_column_int64(stmt, 4);
+        Node node;
+        strcpy(node.ip, ip);
+        node.port = (uint16_t)sqlite3_column_int(stmt, 1);
+        node.is_active = sqlite3_column_int(stmt, 2);
 
-        node_count++;
+        arr_push(nodes, node);
     }
 
     sqlite3_finalize(stmt);
 
     if (rc != SQLITE_DONE) {
-        fprintf(stderr, "Failed to fetch nodes: %s\n", sqlite3_errmsg(db));
-        return -1;
+        fprintf(stderr, "[DATABASE] Failed to fetch nodes: %s\n", sqlite3_errmsg(db));
+        arr_free(nodes);
+        return NULL;
     }
 
-    return 0;
+    return nodes;
 }
 
 
@@ -233,7 +232,7 @@ FileInfo* fetch_fileinfo(sqlite3* db, const char* filename)
         int node_id = sqlite3_column_int(stmt, 0);
         chunks[count].index = sqlite3_column_int(stmt, 1);
         chunks[count].size = sqlite3_column_int(stmt, 2);
-        chunks[count].host = *fetch_nodeinfo(db, node_id);
+        chunks[count].host = *fetch_node(db, node_id);
 
         count++;
     }
@@ -250,51 +249,42 @@ FileInfo* fetch_fileinfo(sqlite3* db, const char* filename)
     return NULL;
 }
 
-int fetch_files(sqlite3 *db, FileInfo **files)
+FileInfo* fetch_files(sqlite3 *db)
 {
     const char *count_sql = "SELECT name, size FROM files;";
 
     sqlite3_stmt *stmt = prepare_stmts(db, count_sql);
-    if (!stmt) { return -1; }
+    if (!stmt) { return NULL; }
 
-    FileInfo *result = NULL;
-    int       count    = 0;
-    int       capacity = 0;
-    int       rc;
+    FileInfo* files = NULL;
+    int rc;
 
     while ((rc = sqlite3_step(stmt)) == SQLITE_ROW) {
-        if (count == capacity) {
-            int new_capacity = (capacity) ? capacity * 2 : 8;
+        FileInfo file;
 
-            FileInfo *tmp = realloc(result, new_capacity * sizeof(FileInfo));
-            if (!tmp) { goto error; }
-
-            result   = tmp;
-            capacity = new_capacity;
+        const char* name = (const char*)sqlite3_column_text(stmt, 0);
+        if (!name) {
+            fprintf(stderr, "[DATABASE] Failed to fetch IP\n");
+            sqlite3_finalize(stmt);
+            arr_free(files);
+            return NULL;
         }
 
-        memset(&result[count], 0, sizeof(result[count]));
+        strcpy(file.name, name);
+        file.totalsize = sqlite3_column_int64(stmt, 1);
 
-        const unsigned char *name = sqlite3_column_text(stmt, 0);
-
-        snprintf(result[count].name, sizeof(result[count].name), "%s",
-                 (const char *)name);
-
-        result[count].totalsize = sqlite3_column_int64(stmt, 1);
-
-        count++;
+        arr_push(files, file);
     }
 
-    if (rc != SQLITE_DONE) { goto error; }
-
     sqlite3_finalize(stmt);
-    *files = result;
-    return count;
 
-    error:
-    sqlite3_finalize(stmt);
-    free(result);
-    return -1;
+    if (rc != SQLITE_DONE) {
+        fprintf(stderr, "[DATABASE] Failed to fetch files: %s\n", sqlite3_errmsg(db));
+        arr_free(files);
+        return NULL;
+    }
+
+    return files;
 }
 
 // ============================================================================
@@ -315,7 +305,7 @@ int insert_node(sqlite3 *db, const char *ip, uint16_t port)
     sqlite3_finalize(stmt);
 
     if (rc != SQLITE_DONE) {
-        fprintf(stderr, "Failed to insert node: %s\n", sqlite3_errmsg(db));
+        fprintf(stderr, "[DATABASE] Failed to insert node: %s\n", sqlite3_errmsg(db));
         return -1;
     }
 
@@ -339,7 +329,7 @@ int insert_file(sqlite3 *db, const char *filename, size_t filesize)
     sqlite3_finalize(stmt);
 
     if (rc != SQLITE_DONE) {
-        fprintf(stderr, "Failed to insert file: %s\n", sqlite3_errmsg(db));
+        fprintf(stderr, "[DATABASE] Failed to insert file: %s\n", sqlite3_errmsg(db));
         return -1;
     }
 
@@ -348,8 +338,9 @@ int insert_file(sqlite3 *db, const char *filename, size_t filesize)
 
 int insert_chunk(sqlite3 *db, int file_id, int node_id, int index, size_t size)
 {
-    const char *insert_sql = "INSERT INTO chunks (file_id, node_id, chunk_index, size) "
-                             "VALUES (?, ?, ?, ?);";
+    const char *insert_sql =
+        "INSERT INTO chunks (file_id, node_id, chunk_index, size) "
+        "VALUES (?, ?, ?, ?);";
 
     sqlite3_stmt *stmt = prepare_stmts(db, insert_sql);
     if (!stmt) { return -1; }
@@ -363,7 +354,7 @@ int insert_chunk(sqlite3 *db, int file_id, int node_id, int index, size_t size)
     sqlite3_finalize(stmt);
 
     if (rc != SQLITE_DONE) {
-        fprintf(stderr, "Failed to insert chunk: %s\n", sqlite3_errmsg(db));
+        fprintf(stderr, "[DATABASE] Failed to insert chunk: %s\n", sqlite3_errmsg(db));
         return -1;
     }
 
@@ -388,7 +379,7 @@ int delete_file(sqlite3 *db, const char *filename)
     sqlite3_finalize(stmt);
 
     if (rc != SQLITE_DONE) {
-        fprintf(stderr, "Failed to delete file: %s\n", filename);
+        fprintf(stderr, "[DATABASE] Failed to delete file: %s\n", filename);
         return -1;
     }
 
@@ -409,7 +400,7 @@ int delete_chunk(sqlite3 *db, int file_id)
     sqlite3_finalize(stmt);
 
     if (rc != SQLITE_DONE) {
-        fprintf(stderr, "Failed to delete chunk associated with file id: %d\n", file_id);
+        fprintf(stderr, "[DATABASE] Failed to delete chunk associated with file id: %d\n", file_id);
         return -1;
     }
 
@@ -420,56 +411,15 @@ int delete_chunk(sqlite3 *db, int file_id)
 //    UPDATE AND REGISTER DATANODE IN SQLITE DATABASE
 // ============================================================================
 
-pthread_mutex_t nodes_mutex = PTHREAD_MUTEX_INITIALIZER;
-
-int find_node(int node_id)
-{
-    for (int i = 0; i < node_count; i++) {
-        if (nodes[i].id == node_id) { return i; }
-    }
-
-    return -1;
-}
-
-static int sync_in_memory_nodes(int node_id, const char *ip, uint16_t port,
-                                int is_active, time_t now)
-{
-    pthread_mutex_lock(&nodes_mutex);
-
-    int idx    = find_node(node_id);
-
-    if (idx == -1) {
-        if (node_count >= MAX_NODES) {
-            pthread_mutex_unlock(&nodes_mutex);
-            return -1;
-        }
-
-        idx = node_count++;
-    }
-
-    nodes[idx].id = node_id;
-
-    if (ip != NULL) {
-        strcpy(nodes[idx].host.ip, ip);
-    }
-
-    if (port != 0) {
-        nodes[idx].host.port = port;
-    }
-
-    nodes[idx].is_active      = is_active;
-    nodes[idx].last_heartbeat = now;
-
-    pthread_mutex_unlock(&nodes_mutex);
-
-    return 0;
-}
-
 int register_node(sqlite3 *db, const char *ip, uint16_t port)
 {
-    const char *insert_sql = "INSERT INTO nodes (ip, port, is_active, last_heartbeat) "
-                             "VALUES (?, ?, 1, ?) "
-                             "ON CONFLICT(ip, port) DO NOTHING;";
+    const char *insert_sql =
+        "INSERT INTO nodes (ip, port, is_active, last_heartbeat) "
+        "VALUES (?, ?, 1, ?) "
+        "ON CONFLICT(ip, port) DO UPDATE "
+        "SET is_active = 1, "
+        "last_heartbeat = excluded.last_heartbeat "
+        "RETURNING id;";
 
     pthread_mutex_lock(&db_mutex);
 
@@ -479,34 +429,32 @@ int register_node(sqlite3 *db, const char *ip, uint16_t port)
         return -1;
     }
 
-    time_t now = time(NULL);
-
     sqlite3_bind_text(stmt, 1, ip, -1, SQLITE_TRANSIENT);
     sqlite3_bind_int(stmt, 2, port);
-    sqlite3_bind_int64(stmt, 3, (sqlite3_int64)now);
+    sqlite3_bind_int64(stmt, 3, (sqlite3_int64)time(NULL));
+
+    int node_id = -1;
 
     int rc = sqlite3_step(stmt);
-    sqlite3_finalize(stmt);
-
-    pthread_mutex_unlock(&db_mutex);
-
-    if (rc != SQLITE_DONE) {
-        fprintf(stderr, "Failed to insert node: %s\n", sqlite3_errmsg(db));
-        return -1;
+    if (rc == SQLITE_ROW) {
+        node_id = sqlite3_column_int(stmt, 0);
+    }
+    else {
+        fprintf(stderr, "[DATABASE] Failed to insert node: %s\n", sqlite3_errmsg(db));
     }
 
-    int node_id = fetch_nodeid(db, ip, port);
+    sqlite3_finalize(stmt);
+    pthread_mutex_unlock(&db_mutex);
 
-    rc = sync_in_memory_nodes(node_id, ip, port, 1, now);
-
-    return (rc == -1) ? -1 : node_id;
+    return node_id;
 }
 
 int update_node(sqlite3 *db, int node_id, int is_active)
 {
-    const char *update_sql = "UPDATE nodes "
-                             "SET is_active = ?, last_heartbeat = ? "
-                             "WHERE id = ?;";
+    const char *update_sql =
+        "UPDATE nodes "
+        "SET is_active = ?, last_heartbeat = ? "
+        "WHERE id = ?;";
 
     pthread_mutex_lock(&db_mutex);
 
@@ -528,9 +476,39 @@ int update_node(sqlite3 *db, int node_id, int is_active)
     pthread_mutex_unlock(&db_mutex);
 
     if (rc != SQLITE_DONE) {
-        fprintf(stderr, "Failed to update table: %s\n", sqlite3_errmsg(db));
+        fprintf(stderr, "[DATABASE] Failed to update table: %s\n", sqlite3_errmsg(db));
         return -1;
     }
 
-    return sync_in_memory_nodes(node_id, NULL, 0, is_active, now);
+    return 0;
+}
+
+int deactivate_inactive_nodes(sqlite3 *db)
+{
+    const char* deactivate_sql =
+        "UPDATE nodes "
+        "SET is_active = 0 "
+        "WHERE is_active = 1 "
+        "AND (? - last_heartbeat) > 15;";
+
+    pthread_mutex_lock(&db_mutex);
+
+    sqlite3_stmt* stmt = prepare_stmts(db, deactivate_sql);
+    if (!stmt) {
+        pthread_mutex_unlock(&db_mutex);
+        return -1;
+    }
+
+    sqlite3_bind_int64(stmt, 1, (sqlite3_int64)time(NULL));
+
+    int rc = sqlite3_step(stmt);
+    if (rc != SQLITE_DONE) {
+        fprintf(stderr, "[DATABASE] Failed to update inactivity status: %s\n", sqlite3_errmsg(db));
+    }
+
+    sqlite3_finalize(stmt);
+
+    pthread_mutex_unlock(&db_mutex);
+
+    return (rc == SQLITE_DONE) ? 0 : -1;
 }

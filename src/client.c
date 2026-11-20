@@ -8,7 +8,7 @@
 #include <sys/socket.h>
 #include <sys/stat.h>
 #include <unistd.h>
-#include "utils.h"
+#include "net.h"
 
 typedef struct {
     int    index;                // Index of chunk, used to recover back the original order
@@ -258,12 +258,13 @@ static int ls(Node *meta)
 {
     char request[MAX_LINE_LEN] = "LIST";
     char response[MAX_LINE_LEN];
+    int file_count = 0;
 
     int client_fd = metadata_request(meta, request, response);
     if (client_fd == -1) { return -1; }
 
-    if (strcmp(response, "READY") != 0) {
-        fprintf(stderr, "[META] invalid-response: %s\n", response);
+    if (sscanf(response, "LIST_OK %d", &file_count) != 1) {
+        fprintf(stderr, "[META] BAD_RESPONSE: %s\n", response);
         return -1;
     }
 
@@ -274,13 +275,27 @@ static int ls(Node *meta)
     printf("│    filename    │  size  │\n");
     printf("╞════════════════╪════════╡\n");
 
-    while (recv_line(client_fd, response, sizeof response) == 0 &&
-           strcmp(response, "END") != 0) {
-        if (sscanf(response, "%s %zu", filename, &filesize) != 2) { continue; }
+    for (int i = 0; i < file_count; i++) {
+        int rc = recv_line(client_fd, response, sizeof response);
+        if (rc == -1) {
+            fprintf(stderr, "[CLIENT] Failed to receive response\n");
+            continue;
+        }
+
+        if (sscanf(response, "LIST %s %zu", filename, &filesize) != 2) {
+            fprintf(stderr, "[META] BAD_RESPONSE: %s\n", response);
+            continue;
+        }
+
         printf("│ %-14s │ %6zu │\n", filename, filesize);
     }
 
     printf("╰────────────────┴────────╯\n");
+
+    recv_line(client_fd, response, sizeof response);
+    if (strcmp(response, "LIST_END") != 0) {
+        fprintf(stderr, "[META] Invalid end marker\n");
+    }
 
     close(client_fd);
     return 0;
@@ -303,7 +318,7 @@ static int put(Node *meta, const char *localfile, const char *remote_name)
     int client_fd = metadata_request(meta, request, response);
     if (client_fd == -1) { return -1; }
 
-    if (sscanf(response, "STORE %d", &chunk_count) != 1) {
+    if (sscanf(response, "PUT_OK %d", &chunk_count) != 1) {
         fprintf(stderr, "[META] %s\n", response);
         close(client_fd);
         return -1;
@@ -314,7 +329,6 @@ static int put(Node *meta, const char *localfile, const char *remote_name)
     bool      failed = false;
 
     for (int i = 0; i < chunk_count; i++) {
-
         if (recv_line(client_fd, response, MAX_LINE_LEN) < 0) {
             fprintf(stderr, "[META] %s\n", response);
             failed = true;
@@ -344,7 +358,7 @@ static int put(Node *meta, const char *localfile, const char *remote_name)
 
         int rc = pthread_create(&threads[i], NULL, upload_chunk, chunk);
         if (rc != 0) {
-            fprintf(stderr, "ERR Failed to create upload thread: %s\n", strerror(rc));
+            fprintf(stderr, "[CLIENT] ERR Failed to create upload thread: %s\n", strerror(rc));
             free(chunk);
             failed = true;
             break;
@@ -365,6 +379,7 @@ static int put(Node *meta, const char *localfile, const char *remote_name)
     if (failed) {
         // FIXME: Tell metadata that full file upload is failed if some
         // chunks are uploaded then delete them from storage nodes.
+        // Metadata already knows the storage node locations.
 
         close(client_fd);
         return -1;
@@ -373,13 +388,13 @@ static int put(Node *meta, const char *localfile, const char *remote_name)
     snprintf(request, sizeof request, "COMMIT %s %zu", remote_name, localfile_size);
 
     if (send_line(client_fd, request) < 0) {
-        fprintf(stderr, "ERR failed to send commit request\n");
+        fprintf(stderr, "[CLIENT] ERR failed to send commit request\n");
         close(client_fd);
         return -1;
     }
 
     if (recv_line(client_fd, response, MAX_LINE_LEN) < 0) {
-        fprintf(stderr, "ERR failed to receive response\n");
+        fprintf(stderr, "[CLIENT] ERR failed to receive response\n");
         close(client_fd);
         return -1;
     }
@@ -419,7 +434,7 @@ static int get(Node *meta, const char *remotefile, const char *local_name)
     for (int i = 0; i < chunk_count; i++) {
 
         if (recv_line(client_fd, response, MAX_LINE_LEN) < 0) {
-            fprintf(stderr, "ERR failed to receive resonse\n");
+            fprintf(stderr, "[CLIENT] ERR failed to receive resonse\n");
             close(client_fd);
             failed = true;
             break;
@@ -443,7 +458,7 @@ static int get(Node *meta, const char *remotefile, const char *local_name)
 
         int rc = pthread_create(&threads[i], NULL, download_chunk, chunk);
         if (rc != 0) {
-            fprintf(stderr, "ERR failed to create download thread: %s\n", strerror(rc));
+            fprintf(stderr, "[CLIENT] ERR failed to create download thread: %s\n", strerror(rc));
             free(chunk);
             failed = true;
             break;
@@ -457,29 +472,35 @@ static int get(Node *meta, const char *remotefile, const char *local_name)
         if (rc != 0 || retval[i] == NULL) { failed = true; }
     }
 
+    if (failed) {
+        for (int i = 0; i < chunk_count; i++) {
+            free(retval[i]);
+        }
+
+        printf("Failed to download file\n");
+        return -1;
+    }
+
     int out = open(local_name, O_WRONLY | O_CREAT | O_TRUNC, 0644);
     if (out < 0) {
         perror("output");
         close(client_fd);
-        return 1;
+        return -1;
     }
 
     size_t filesize = 0;
 
     for (int i = 0; i < chunk_count; i++) {
-        if (retval[i] == NULL)
-            continue;
+        ChunkData *buffer = retval[i];
 
-        ChunkData *data = retval[i];
-
-        if (data) {
+        if (buffer) {
             size_t written = 0;
 
-            while (written < data->size) {
+            while (written < buffer->size) {
                 ssize_t n = write(
                         out,
-                        data->data + written,
-                        data->size - written
+                        buffer->data + written,
+                        buffer->size - written
                         );
 
                 if (n <= 0) {
@@ -492,8 +513,8 @@ static int get(Node *meta, const char *remotefile, const char *local_name)
 
             filesize += written;
 
-            free(data->data);
-            free(data);
+            free(buffer->data);
+            free(buffer);
         }
     }
 

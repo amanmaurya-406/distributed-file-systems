@@ -8,7 +8,7 @@
 #include <sys/socket.h>
 #include <sys/types.h>
 #include <unistd.h>
-#include "utils.h"
+#include "net.h"
 
 int send_all(int fd, const void *buf, size_t n)
 {
@@ -49,9 +49,7 @@ int recv_line(int fd, char *line, size_t cap)
         ssize_t n = recv(fd, &c, 1, 0);
 
         if (n <= 0) {
-            if (n == 0) {
-                fprintf(stderr, "recv_line: connection closed by peer\n");
-            } else {
+            if (n < 0) {
                 perror("recv_line");
             }
 

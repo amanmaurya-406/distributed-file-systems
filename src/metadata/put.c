@@ -1,24 +1,11 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+
+#include "darray.h"
 #include "database.h"
 #include "metadata.h"
-#include "utils.h"
-
-static Node *get_available_nodes(int *locations_count)
-{
-    Node *locations = calloc(MAX_NODES, sizeof(NodeInfo));
-
-    int j = 0;
-    for (int i = 0; i < node_count; i++) {
-        if (!nodes[i].is_active) { continue; }
-
-        locations[j++] = nodes[i].host;
-    }
-
-    *locations_count = j;
-    return locations;
-}
+#include "net.h"
 
 int metadata_put(sqlite3 *db, int fd, char *request, UploadContext* upload)
 {
@@ -43,20 +30,29 @@ int metadata_put(sqlite3 *db, int fd, char *request, UploadContext* upload)
         return -1;
     }
 
-    int location_count;
-    upload->locations = get_available_nodes(&location_count);
+    Node* active_nodes = fetch_nodes(db, Active);
+    if (active_nodes == NULL) {
+        fprintf(stderr, "[META] None of the storage nodes are active\n");
+        send_line(fd, "ERR storage-nodes-are-inactive");
+        arr_free(active_nodes);
+        return -1;
+    }
 
     int required_chunks = (int)(filesize / MAX_CHUNK_SIZE) + (filesize % MAX_CHUNK_SIZE != 0);
-    if (required_chunks > location_count) { required_chunks = location_count; }
+    if (required_chunks > arr_len(active_nodes)) { required_chunks = arr_len(active_nodes); }
 
+    upload->locations      = active_nodes;
     upload->location_count = required_chunks;
-    upload->chunk_sizes = calloc(required_chunks, sizeof(size_t));
+    upload->chunk_sizes    = calloc(required_chunks, sizeof(size_t));
 
     char response[MAX_LINE_LEN];
 
-    snprintf(response, MAX_LINE_LEN, "STORE %d", required_chunks);
+    snprintf(response, MAX_LINE_LEN, "PUT_OK %d", required_chunks);
+    printf("[CLIENT ⬆] %s\n", response);
+
     if (send_line(fd, response) != 0) {
-        fprintf(stderr, "ERR sending STORE request failed\n");
+        fprintf(stderr, "[META] ERR sending STORE request failed\n");
+        arr_free(active_nodes);
         return -1;
     }
 
@@ -67,12 +63,17 @@ int metadata_put(sqlite3 *db, int fd, char *request, UploadContext* upload)
         upload->chunk_sizes[i] = base_size + (i < remainder);
 
         snprintf(response, MAX_LINE_LEN, "STORE %s %hu %zu", upload->locations[i].ip, upload->locations[i].port, upload->chunk_sizes[i]);
+        printf("[CLIENT ⬆] %s\n", response);
 
         if (send_line(fd, response) != 0) {
-            fprintf(stderr, "ERR sending STORE location failed\n");
+            fprintf(stderr, "[META] ERR sending STORE location failed\n");
+            arr_free(active_nodes);
             return -1;
         }
     }
+
+    // put request end marker
+    // send_line(fd, "STORE_END");
 
     return 0;
 }

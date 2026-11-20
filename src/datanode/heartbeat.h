@@ -1,7 +1,7 @@
 #ifndef HEARTBEAT_H
 #define HEARTBEAT_H
 
-#include "utils.h"
+#include "net.h"
 
 typedef struct {
     Node* md_node;

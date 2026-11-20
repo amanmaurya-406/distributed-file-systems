@@ -1,35 +1,43 @@
 #include <sqlite3.h>
 #include <stdio.h>
-#include <stdlib.h>
+
+#include "darray.h"
 #include "database.h"
 #include "metadata.h"
-#include "utils.h"
+#include "net.h"
 
 int metadata_list(sqlite3 *db, int fd)
 {
-    int rc = send_line(fd, "READY");
-    if (rc == -1) {
-        fprintf(stderr, "Sending READY state failed\n");
+    char response[MAX_LINE_LEN];
+    FileInfo* files = fetch_files(db);
+
+    snprintf(response, MAX_LINE_LEN, "LIST_OK %d", arr_len(files));
+
+    printf("[CLIENT ⬆] %s\n", response);
+    if (send_line(fd, response) < 0) {
+        fprintf(stderr, "[META] Sending LIST count failed\n");
         return -1;
     }
 
-    char request[MAX_LINE_LEN];
-    FileInfo* files = NULL;
-
-    int file_count = fetch_files(db, &files);
-
-    for (int i = 0; i < file_count; i++) {
-        snprintf(request, MAX_LINE_LEN, "%.255s %zu", files[i].name,
+    for (int i = 0; i < arr_len(files); i++) {
+        snprintf(response, MAX_LINE_LEN, "LIST %.255s %zu", files[i].name,
                 files[i].totalsize);
 
-        if (send_line(fd, request) < 0) {
-            fprintf(stderr, "Sending available files failed\n");
-            free(files);
+        printf("[CLIENT ⬆] %s\n", response);
+        if (send_line(fd, response) < 0) {
+            fprintf(stderr, "[META] Sending available files failed\n");
+            arr_free(files);
             return -1;
         }
     }
 
-    free(files);
-    send_line(fd, "END");
+    arr_free(files);
+
+    printf("[CLIENT ⬆] LIST_END\n");
+    if (send_line(fd, "LIST_END") < 0) {
+        fprintf(stderr, "[META] Sending LIST_END failed\n");
+        return -1;
+    }
+
     return 0;
 }

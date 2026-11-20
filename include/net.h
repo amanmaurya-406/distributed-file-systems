@@ -1,5 +1,5 @@
-#ifndef UTILS_H
-#define UTILS_H
+#ifndef NET_H
+#define NET_H
 
 #include <stddef.h>
 #include <stdint.h>
@@ -17,6 +17,7 @@
 #define METADATA_DEFAULT_PORT 9000
 
 typedef struct {
+    int      is_active;
     char     ip[MAX_IP_LEN];
     uint16_t port;
 } Node;

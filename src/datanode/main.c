@@ -1,4 +1,5 @@
 #define _POSIX_C_SOURCE 200809L
+
 #include <errno.h>
 #include <fcntl.h>
 #include <pthread.h>
@@ -11,7 +12,8 @@
 #include <netinet/in.h>
 #include <arpa/inet.h>
 #include <unistd.h>
-#include "utils.h"
+
+#include "net.h"
 #include "heartbeat.h"
 
 typedef struct {
@@ -130,13 +132,13 @@ void* connection_handler(void* arg)
 
         int out = open(path, O_WRONLY | O_CREAT | O_TRUNC, 0644);
         if (out < 0) {
-            fprintf(stderr, "ERR failed to create file: %s\n", filename);
+            fprintf(stderr, "[DATANODE] ERR failed to create file: %s\n", filename);
             send_line(fd, "ERR file-creation-failed");
             goto cleanup;
         }
 
         if (send_line(fd, "READY") < 0) {
-            fprintf(stderr, "ERR failed to send `READY` status");
+            fprintf(stderr, "[DATANODE] ERR failed to send `READY` status");
             close(out);
             goto cleanup;
         }
@@ -281,7 +283,7 @@ void* client_handler(void* arg)
         pthread_t thread;
         int rc = pthread_create(&thread, NULL, connection_handler, c_args);
         if (rc != 0) {
-            fprintf(stderr, "pthread_create: %s\n", strerror(rc));
+            fprintf(stderr, "[DATANODE] pthread_create: %s\n", strerror(rc));
 
             free(c_args->directory);
             free(c_args);

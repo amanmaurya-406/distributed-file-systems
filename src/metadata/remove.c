@@ -5,9 +5,10 @@
 #include <stdlib.h>
 #include <string.h>
 #include <unistd.h>
+
 #include "database.h"
 #include "metadata.h"
-#include "utils.h"
+#include "net.h"
 
 typedef struct {
     char      *filename;
@@ -71,7 +72,7 @@ int metadata_delete(sqlite3 *db, int fd, char *request)
 
     FileInfo *file = fetch_fileinfo(db, filename);
     if (!file) {
-        fprintf(stderr, "[CLIENT] file '%s' not found\n", filename);
+        fprintf(stderr, "[CLIENT] File '%s' not found\n", filename);
         send_line(fd, "file-not-found");
         return -1;
     }
@@ -95,7 +96,7 @@ int metadata_delete(sqlite3 *db, int fd, char *request)
 
         int rc = pthread_create(&datanode_thread[i], NULL, delete_request, d_arg);
         if (rc != 0) {
-            fprintf(stderr, "Failed to create deletion thread: %s\n", strerror(rc));
+            fprintf(stderr, "[META] Failed to create deletion thread: %s\n", strerror(rc));
             free(d_arg);
             failed = true;
             break;
@@ -119,9 +120,6 @@ int metadata_delete(sqlite3 *db, int fd, char *request)
     }
 
     if (delete_file(db, filename) == -1) {
-        fprintf(stderr, "ERR file chunks from datanodes are deleted\n");
-        fprintf(stderr, "   but deleting file entry from database failed\n");
-
         // FIXME: Mark file as deleted in database or try again to delete that entry
 
         // Do we really need to send this or we should send deleted successfully
@@ -129,7 +127,11 @@ int metadata_delete(sqlite3 *db, int fd, char *request)
         // return -1;
     }
 
-    send_line(fd, "DELETE_OK");
+    printf("[CLIENT ⬆] DELETE_OK\n");
+    if (send_line(fd, "DELETE_OK") < 0) {
+        fprintf(stderr, "[META] Sending DELETE_OK failed\n");
+        return -1;
+    }
 
     return 0;
 }

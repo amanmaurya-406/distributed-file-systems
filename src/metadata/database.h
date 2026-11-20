@@ -6,7 +6,7 @@
 #include <stdint.h>
 #include <time.h>
 #include <unistd.h>
-#include "utils.h"
+#include "net.h"
 
 typedef struct {
     int    id;
@@ -29,7 +29,7 @@ typedef struct {
     ChunkInfo *chunks;
 } FileInfo;
 
-int find_node(int node_id);
+enum ActiveStatus { Inactive, Active, All };
 
 sqlite3      *setup_db(const char *database);
 sqlite3_stmt *prepare_stmts(sqlite3 *db, const char *query);
@@ -37,12 +37,12 @@ sqlite3_stmt *prepare_stmts(sqlite3 *db, const char *query);
 #define SQL_QUERY_SIZE 256
 
 int   fetch_nodeid(sqlite3 *db, const char *ip, uint16_t port);
-Node* fetch_nodeinfo(sqlite3* db, int node_id);
-int   fetch_nodes(sqlite3 *db);
+Node* fetch_node(sqlite3* db, int node_id);
+Node* fetch_nodes(sqlite3 *db, int status);
 
 int       fetch_fileid(sqlite3 *db, const char *filename);
 FileInfo* fetch_fileinfo(sqlite3 *db, const char *filename);
-int       fetch_files(sqlite3 *db, FileInfo **files);
+FileInfo* fetch_files(sqlite3 *db);
 
 int insert_node(sqlite3 *db, const char *ip, uint16_t port);
 int insert_file(sqlite3 *db, const char *filename, size_t filesize);
@@ -53,5 +53,6 @@ int delete_chunk(sqlite3 *db, int file_id);
 
 int register_node(sqlite3 *db, const char *ip, uint16_t port);
 int update_node(sqlite3 *db, int node_id, int is_active);
+int deactivate_inactive_nodes(sqlite3* db);
 
 #endif

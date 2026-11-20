@@ -1,8 +1,9 @@
-#include "heartbeat.h"
-#include "utils.h"
 #include <stdio.h>
 #include <string.h>
 #include <unistd.h>
+
+#include "heartbeat.h"
+#include "net.h"
 
 void* heartbeat_handler(void* arg)
 {

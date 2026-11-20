@@ -1,12 +1,15 @@
 CC := gcc
 
 CPPFLAGS := -Iinclude
-CFLAGS := -std=c11 -Wall -Wextra -Wpedantic -O2 -fsanitize=address -fno-omit-frame-pointer -g -MMD -MP
-LDFLAGS := -fsanitize=address
-LDLIBS := -lsqlite3
+CFLAGS := -std=c11 -Wall -Wextra -Wpedantic -MMD -MP
+LDFLAGS := 
+LDLIBS := -lsqlite3 -pthread
 
 ifdef DEBUG
-CFLAGS += -DDEBUG -O0
+	CFLAGS += -O0 -DDEBUG -g -fsanitize=address -fno-omit-frame-pointer 
+	LDFLAGS := -fsanitize=address
+else
+	CFLAGS += -O2
 endif
 
 SRC_DIR := src
@@ -17,22 +20,22 @@ CLIENT := $(BIN_DIR)/dfs
 METADATA := $(BIN_DIR)/metadata
 DATANODE := $(BIN_DIR)/storage
 
-# Common objects
-COMMON_OBJS := $(BUILD_DIR)/utils.o
+# Source files
+COMMON_SRC := $(wildcard $(SRC_DIR)/common/*.c)
+CLIENT_SRC := $(SRC_DIR)/client.c $(COMMON)
+METADATA_SRC := $(wildcard $(SRC_DIR)/metadata/*.c) $(COMMON)
+DATANODE_SRC := $(wildcard $(SRC_DIR)/datanode/*.c) $(COMMON)
 
-# Executable-specific objects
-CLIENT_OBJS := $(BUILD_DIR)/client.o
+# Object files
+COMMON_OBJS := $(patsubst $(SRC_DIR)/%.c,$(BUILD_DIR)/%.o,$(COMMON_SRC))
+CLIENT_OBJS := $(patsubst $(SRC_DIR)/%.c,$(BUILD_DIR)/%.o,$(CLIENT_SRC))
+METADATA_OBJS := $(patsubst $(SRC_DIR)/%.c,$(BUILD_DIR)/%.o,$(METADATA_SRC))
+DATANODE_OBJS := $(patsubst $(SRC_DIR)/%.c,$(BUILD_DIR)/%.o,$(DATANODE_SRC))
 
-METADATA_OBJS := $(patsubst $(SRC_DIR)/%.c,$(BUILD_DIR)/%.o,\
-    $(wildcard $(SRC_DIR)/metadata/*.c))
-
-DATANODE_OBJS := $(patsubst $(SRC_DIR)/%.c,$(BUILD_DIR)/%.o,\
-    $(wildcard $(SRC_DIR)/datanode/*.c))
-
-ALL_OBJS := $(COMMON_OBJS) $(CLIENT_OBJS) \
-            $(METADATA_OBJS) $(DATANODE_OBJS)
-
-DEPS := $(ALL_OBJS:.o=.d)
+DEPS := $(COMMON_OBJS:.o=.d) \
+        $(CLIENT_OBJS:.o=.d) \
+        $(METADATA_OBJS:.o=.d) \
+        $(DATANODE_OBJS:.o=.d)
 
 .PHONY: all clean
 
