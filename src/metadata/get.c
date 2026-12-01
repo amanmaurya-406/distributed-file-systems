@@ -2,6 +2,7 @@
 #include <stdlib.h>
 
 #include "database.h"
+#include "logger.h"
 #include "metadata.h"
 #include "net.h"
 
@@ -11,23 +12,23 @@ int metadata_get(sqlite3 *db, int fd, char *request)
     char response[MAX_LINE_LEN];
 
     if (sscanf(request, "GET %255s", filename) != 1) {
-        fprintf(stderr, "[META] Invalid GET request\n");
-        send_line(fd, "ERR invalid-request");
+        LOG_WARN(log_fp, "[META] Invalid request: %s", request);
+        send_line(fd, "ERR bad-request");
         return -1;
     }
 
     FileInfo *file = fetch_fileinfo(db, filename);
     if (!file) {
-        fprintf(stderr, "[META] File '%s' not found\n", filename);
+        LOG_INFO(log_fp, "[META] File '%s' not found", filename);
         send_line(fd, "file-not-found");
         return -1;
     }
 
     snprintf(response, MAX_LINE_LEN, "GET_OK %zu %d", file->totalsize, file->chunk_count);
-    printf("[CLIENT ⬆] %s\n", response);
+    LOG_INFO(log_fp, "[CLIENT ⬆] %s", response);
 
     if (send_line(fd, response) < 0) {
-        fprintf(stderr, "[META] ERR failed to send response\n");
+        LOG_WARN(log_fp, "[META] ERR failed to send response");
         free(file->chunks);
         free(file);
         return -1;
@@ -36,10 +37,10 @@ int metadata_get(sqlite3 *db, int fd, char *request)
     for (int i = 0; i < file->chunk_count; i++) {
         snprintf(response, MAX_LINE_LEN, "GET_FROM %s %hu %s", file->chunks[i].host.ip,
                  file->chunks[i].host.port, file->name);
-        printf("[CLIENT ⬆] %s\n", response);
+        LOG_INFO(log_fp, "[CLIENT ⬆] %s", response);
 
         if (send_line(fd, response) < 0) {
-            fprintf(stderr, "[META] ERR failed to send response\n");
+            LOG_WARN(log_fp, "[META] ERR failed to send response");
             free(file->chunks);
             free(file);
             return -1;

@@ -1,4 +1,5 @@
 #define _POSIX_C_SOURCE 200809L
+#include <arpa/inet.h>
 #include <ctype.h>
 #include <netdb.h>
 #include <netinet/in.h>
@@ -112,11 +113,11 @@ int listen_on(uint16_t port)
     int reuse_addr = 1;
     setsockopt(socket_fd, SOL_SOCKET, SO_REUSEADDR, &reuse_addr, sizeof reuse_addr);
 
-    struct sockaddr_in server_addr = { 0 };
-
-    server_addr.sin_family      = AF_INET;
-    server_addr.sin_addr.s_addr = htonl(INADDR_ANY);
-    server_addr.sin_port        = htons(port);
+    struct sockaddr_in server_addr = {
+        .sin_family      = AF_INET,
+        .sin_port        = htons(port),
+        .sin_addr.s_addr = htonl(INADDR_ANY),
+    };
 
     int status = bind(socket_fd, (struct sockaddr *)&server_addr, sizeof server_addr);
     if (status == -1) {
@@ -135,7 +136,19 @@ int listen_on(uint16_t port)
     return socket_fd;
 }
 
-int valid_name(const char *name)
+int is_valid_ip(const char* ip)
+{
+    struct addrinfo addr;
+
+    if (inet_pton(AF_INET, ip, &addr) != 1) {
+        fprintf(stderr, "[DATABASE] ERR Invalid IP: %s\n", ip);
+        return -1;
+    }
+
+    return 0;
+}
+
+int is_valid_name(const char *name)
 {
     if (name == NULL || name[0] == '.') { return 0; }
 

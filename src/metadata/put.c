@@ -4,6 +4,7 @@
 
 #include "darray.h"
 #include "database.h"
+#include "logger.h"
 #include "metadata.h"
 #include "net.h"
 
@@ -13,26 +14,26 @@ int metadata_put(sqlite3 *db, int fd, char *request, UploadContext* upload)
     size_t filesize;
 
     if (sscanf(request, "PUT %255s %zu", filename, &filesize) != 2) {
-        fprintf(stderr, "[CLIENT] invalid PUT request\n");
-        send_line(fd, "ERR invalid-request");
+        LOG_ERROR(log_fp, "[CLIENT] Invalid request: %s", request);
+        send_line(fd, "ERR bad-request");
         return -1;
     }
 
-    if (!valid_name(filename)) {
-        fprintf(stderr, "[CLIENT] invalid filename\n");
+    if (!is_valid_name(filename)) {
+        LOG_WARN(log_fp, "[CLIENT] invalid filename");
         send_line(fd, "ERR invalid-filename");
         return -1;
     }
 
     if (fetch_fileid(db, filename) != -1) {
-        fprintf(stderr, "[CLIENT] File already exists\n");
+        LOG_INFO(log_fp, "[CLIENT] File already exists");
         send_line(fd, "ERR file-already-exists");
         return -1;
     }
 
     Node* active_nodes = fetch_nodes(db, Active);
     if (active_nodes == NULL) {
-        fprintf(stderr, "[META] None of the storage nodes are active\n");
+        LOG_WARN(log_fp, "[META] None of the storage nodes are active");
         send_line(fd, "ERR storage-nodes-are-inactive");
         arr_free(active_nodes);
         return -1;
@@ -48,10 +49,10 @@ int metadata_put(sqlite3 *db, int fd, char *request, UploadContext* upload)
     char response[MAX_LINE_LEN];
 
     snprintf(response, MAX_LINE_LEN, "PUT_OK %d", required_chunks);
-    printf("[CLIENT ⬆] %s\n", response);
+    LOG_INFO(log_fp, "[CLIENT ⬆] %s", response);
 
     if (send_line(fd, response) != 0) {
-        fprintf(stderr, "[META] ERR sending STORE request failed\n");
+        LOG_ERROR(log_fp, "[META] ERR sending STORE request failed");
         arr_free(active_nodes);
         return -1;
     }
@@ -63,10 +64,10 @@ int metadata_put(sqlite3 *db, int fd, char *request, UploadContext* upload)
         upload->chunk_sizes[i] = base_size + (i < remainder);
 
         snprintf(response, MAX_LINE_LEN, "STORE %s %hu %zu", upload->locations[i].ip, upload->locations[i].port, upload->chunk_sizes[i]);
-        printf("[CLIENT ⬆] %s\n", response);
+        LOG_INFO(log_fp, "[CLIENT ⬆] %s", response);
 
         if (send_line(fd, response) != 0) {
-            fprintf(stderr, "[META] ERR sending STORE location failed\n");
+            LOG_ERROR(log_fp, "[META] ERR sending STORE location failed");
             arr_free(active_nodes);
             return -1;
         }

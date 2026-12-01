@@ -48,10 +48,11 @@ int insert_node(sqlite3 *db, const char *ip, uint16_t port);
 int insert_file(sqlite3 *db, const char *filename, size_t filesize);
 int insert_chunk(sqlite3 *db, int file_id, int node_id, int index, size_t size);
 
+int delete_node(sqlite3* db, int node_id);
 int delete_file(sqlite3 *db, const char *filename);
 int delete_chunk(sqlite3 *db, int file_id);
 
-int register_node(sqlite3 *db, const char *ip, uint16_t port);
+int register_node(sqlite3 *db, const char *ip, uint16_t port, int is_active);
 int update_node(sqlite3 *db, int node_id, int is_active);
 int deactivate_inactive_nodes(sqlite3* db);
 

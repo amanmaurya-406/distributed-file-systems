@@ -1,6 +1,9 @@
 assets/
 bin/
 build/
+logs/
 metadata.db
 storage/
 test-files/
+
+compile_commands.json

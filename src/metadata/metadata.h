@@ -1,10 +1,13 @@
 #ifndef METADATA_H
 #define METADATA_H
 
+#include <stdio.h>
 #include <sqlite3.h>
 #include <stddef.h>
 
 #include "net.h"
+
+extern FILE* log_fp;
 
 typedef struct {
     int     location_count;

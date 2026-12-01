@@ -41,8 +41,8 @@ sqlite3_stmt *prepare_stmts(sqlite3 *db, const char *query)
 
     int rc = sqlite3_prepare_v2(db, query, -1, &stmt, NULL);
     if (rc != SQLITE_OK) {
-        fprintf(stderr, "[DATABASE] SQLite error: %s (code: %d, extended: %d)\n", sqlite3_errmsg(db),
-                rc, sqlite3_extended_errcode(db));
+        fprintf(stderr, "[DATABASE] SQLite error: %s (code: %d, extended: %d)\n",
+                         sqlite3_errmsg(db), rc, sqlite3_extended_errcode(db));
         return NULL;
     }
 
@@ -103,9 +103,7 @@ Node* fetch_node(sqlite3* db, int node_id)
 
 Node* fetch_nodes(sqlite3 *db, int status)
 {
-    char select_sql[SQL_QUERY_SIZE] =
-        "SELECT ip, port, is_active "
-        "FROM nodes";
+    char select_sql[SQL_QUERY_SIZE] = "SELECT id, ip, port, is_active FROM nodes";
 
     if (status != All) {
         strcat(select_sql, " WHERE is_active = ?;");
@@ -122,7 +120,7 @@ Node* fetch_nodes(sqlite3 *db, int status)
     int rc;
 
     while ((rc = sqlite3_step(stmt)) == SQLITE_ROW) {
-        const char *ip = (const char *)sqlite3_column_text(stmt, 0);
+        const char *ip = (const char *)sqlite3_column_text(stmt, 1);
         if (!ip) {
             fprintf(stderr, "[DATABASE] Failed to fetch IP\n");
             sqlite3_finalize(stmt);
@@ -132,8 +130,9 @@ Node* fetch_nodes(sqlite3 *db, int status)
 
         Node node;
         strcpy(node.ip, ip);
-        node.port = (uint16_t)sqlite3_column_int(stmt, 1);
-        node.is_active = sqlite3_column_int(stmt, 2);
+        node.id = sqlite3_column_int(stmt, 0);
+        node.port = (uint16_t)sqlite3_column_int(stmt, 2);
+        node.is_active = sqlite3_column_int(stmt, 3);
 
         arr_push(nodes, node);
     }
@@ -365,10 +364,32 @@ int insert_chunk(sqlite3 *db, int file_id, int node_id, int index, size_t size)
 //    DELETION FROM SQLITE DATABASE
 // ============================================================================
 
+int delete_node(sqlite3* db, int node_id)
+{
+    const char* delete_sql = "DELETE FROM nodes WHERE id = ?;";
+
+    sqlite3_stmt* stmt = prepare_stmts(db, delete_sql);
+    if (!stmt) { return -1; }
+
+    sqlite3_bind_int(stmt, 1, node_id);
+
+    int rc = sqlite3_step(stmt);
+
+    if (rc != SQLITE_DONE) {
+        fprintf(stderr, "[DATABASE] Failed to delete node %d: %s (code: %d)\n",
+                node_id, sqlite3_errmsg(db), rc);
+
+        sqlite3_finalize(stmt);
+        return -1;
+    }
+
+    sqlite3_finalize(stmt);
+    return 0;
+}
+
 int delete_file(sqlite3 *db, const char *filename)
 {
-    const char delete_sql[SQL_QUERY_SIZE] = "DELETE FROM files "
-                                            "WHERE name = ?;";
+    const char* delete_sql = "DELETE FROM files WHERE name = ?;";
 
     sqlite3_stmt *stmt = prepare_stmts(db, delete_sql);
     if (!stmt) { return -1; }
@@ -376,20 +397,21 @@ int delete_file(sqlite3 *db, const char *filename)
     sqlite3_bind_text(stmt, 1, filename, -1, SQLITE_TRANSIENT);
 
     int rc = sqlite3_step(stmt);
-    sqlite3_finalize(stmt);
 
     if (rc != SQLITE_DONE) {
-        fprintf(stderr, "[DATABASE] Failed to delete file: %s\n", filename);
+        fprintf(stderr, "[DATABASE] Failed to delete file %s: %s (code: %d)\n", filename, sqlite3_errmsg(db), rc);
+
+        sqlite3_finalize(stmt);
         return -1;
     }
 
+    sqlite3_finalize(stmt);
     return 0;
 }
 
 int delete_chunk(sqlite3 *db, int file_id)
 {
-    const char delete_sql[SQL_QUERY_SIZE] = "DELETE FROM chunks "
-                                            "WHERE file_id = ?;";
+    const char* delete_sql = "DELETE FROM chunks WHERE file_id = ?;";
 
     sqlite3_stmt *stmt = prepare_stmts(db, delete_sql);
     if (!stmt) { return -1; }
@@ -397,13 +419,15 @@ int delete_chunk(sqlite3 *db, int file_id)
     sqlite3_bind_int(stmt, 1, file_id);
 
     int rc = sqlite3_step(stmt);
-    sqlite3_finalize(stmt);
 
     if (rc != SQLITE_DONE) {
-        fprintf(stderr, "[DATABASE] Failed to delete chunk associated with file id: %d\n", file_id);
+        fprintf(stderr, "[DATABASE] Failed to delete chunk associated with file id %d: %s (code: %d)\n", file_id, sqlite3_errmsg(db), rc);
+
+        sqlite3_finalize(stmt);
         return -1;
     }
 
+    sqlite3_finalize(stmt);
     return 0;
 }
 
@@ -411,13 +435,18 @@ int delete_chunk(sqlite3 *db, int file_id)
 //    UPDATE AND REGISTER DATANODE IN SQLITE DATABASE
 // ============================================================================
 
-int register_node(sqlite3 *db, const char *ip, uint16_t port)
+int register_node(sqlite3 *db, const char *ip, uint16_t port, int is_active)
 {
+    // Verify IP is valid or not
+    if (is_valid_ip(ip) == -1) {
+        return -1;
+    }
+
     const char *insert_sql =
         "INSERT INTO nodes (ip, port, is_active, last_heartbeat) "
-        "VALUES (?, ?, 1, ?) "
+        "VALUES (?, ?, ?, ?) "
         "ON CONFLICT(ip, port) DO UPDATE "
-        "SET is_active = 1, "
+        "SET is_active = excluded.is_active, "
         "last_heartbeat = excluded.last_heartbeat "
         "RETURNING id;";
 
@@ -431,7 +460,8 @@ int register_node(sqlite3 *db, const char *ip, uint16_t port)
 
     sqlite3_bind_text(stmt, 1, ip, -1, SQLITE_TRANSIENT);
     sqlite3_bind_int(stmt, 2, port);
-    sqlite3_bind_int64(stmt, 3, (sqlite3_int64)time(NULL));
+    sqlite3_bind_int(stmt, 3, is_active);
+    sqlite3_bind_int64(stmt, 4, (sqlite3_int64)time(NULL));
 
     int node_id = -1;
 
@@ -440,7 +470,8 @@ int register_node(sqlite3 *db, const char *ip, uint16_t port)
         node_id = sqlite3_column_int(stmt, 0);
     }
     else {
-        fprintf(stderr, "[DATABASE] Failed to insert node: %s\n", sqlite3_errmsg(db));
+        fprintf(stderr, "[DATABASE] Failed to register node: %s:%hu: %s\n",
+                ip, port, sqlite3_errmsg(db));
     }
 
     sqlite3_finalize(stmt);

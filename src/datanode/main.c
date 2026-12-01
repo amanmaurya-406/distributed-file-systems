@@ -2,11 +2,13 @@
 
 #include <errno.h>
 #include <fcntl.h>
+#include <poll.h>
 #include <pthread.h>
 #include <stdio.h>
 #include <stdint.h>
 #include <stdlib.h>
 #include <string.h>
+#include <stdbool.h>
 #include <sys/socket.h>
 #include <sys/stat.h>
 #include <netinet/in.h>
@@ -18,105 +20,196 @@
 
 typedef struct {
     int fd;
-    char *directory;
-} ClientArgs;
+    const char* dir;
+} Args;
 
-typedef struct {
-    int id;
-    uint16_t port;
-    char directory[MAX_DIR_LEN];
-} Datanode;
 
+static void  print_usage(const char* program);
+static int   metadata_handshake(Node* md_node, uint16_t datanode_port);
 static void* connection_handler(void*);
-static void* client_handler(void*);
-static int   register_with_metadata(Node* md_node, uint16_t datanode_port);
-static void  usage(const char* program);
+
 
 int main(int argc, char **argv)
 {
+    // Default configuration
     char*    md_ip = METADATA_DEFAULT_IP;
     uint16_t md_port = METADATA_DEFAULT_PORT;
     int i = 1;
 
+    // Parse Arguments
     while (i < argc && argv[i][0] == '-') {
-        if (!strcmp(argv[i], "-h") && i + 1 < argc) {
+        if (strcmp(argv[i], "-h") == 0 && i + 1 < argc) {
             md_ip = argv[i + 1];
             i += 2;
         }
-        else if (!strcmp(argv[i], "-p") && i + 1 < argc) {
+
+        else if (strcmp(argv[i], "-p") == 0 && i + 1 < argc) {
             md_port = strtol(argv[i + 1], NULL, 10);
             i += 2;
         }
+
         else {
-            usage(argv[0]);
-            exit(EXIT_FAILURE);
+            print_usage(argv[0]);
+            return EXIT_FAILURE;
         }
     }
 
     if (i >= argc || i + 1 >= argc) {
-        usage(argv[0]);
+        print_usage(argv[0]);
         return EXIT_FAILURE;
     }
 
-    pthread_t client_thread;
-    Datanode datanode;
+    uint16_t port = strtol(argv[i], NULL, 10);
+    const char* dir = argv[i + 1];
 
-    datanode.port = strtol(argv[i], NULL, 10);
-    strcpy(datanode.directory, argv[i + 1]);
-
-    if (mkdir(datanode.directory, 0755) < 0 && errno != EEXIST) {
-        perror("mkdir");
+    if (mkdir(dir, 0755) < 0 && errno != EEXIST) {
+        fprintf(stderr, "[DATANODE] mkdir: %s\n", strerror(errno));
         return 1;
     }
 
-    // Start client_handler thread
-    int rc = pthread_create(&client_thread, NULL, client_handler, &datanode);
-    if (rc != 0) {
-        perror("[DATANODE] pthread_create client");
-        return EXIT_FAILURE;
-    }
 
     Node md_node;
     strcpy(md_node.ip, md_ip);
     md_node.port = md_port;
 
-    // Register `Datanode` with metadata server
-    int id = register_with_metadata(&md_node, datanode.port);
-    if (id < 0) {
-        perror("[DATANODE] Could note register with metadata server");
+    // Initial handshake with metadata
+    int node_id = metadata_handshake(&md_node, port);
+    if (node_id == -1) {
         return EXIT_FAILURE;
     }
 
-    datanode.id = id;
-
     // Start heartbeat_handler thread
+    pthread_t hb_thread;
     HeartbeatArgs hb_args = {
         .md_node = &md_node,
-        .datanode_id = datanode.id
+        .datanode_id = node_id
     };
 
-    pthread_t hb_thread;
-
-    rc = pthread_create(&hb_thread, NULL, heartbeat_handler, &hb_args);
+    int rc = pthread_create(&hb_thread, NULL, heartbeat_handler, &hb_args);
     if (rc != 0) {
-        perror("[DATANODE] pthread_create heartbeat");
+        fprintf(stderr, "[DATANODE] pthread_create heartbeat: %s\n", strerror(rc));
         return EXIT_FAILURE;
     }
 
     pthread_detach(hb_thread);
-    pthread_join(client_thread, NULL);
+
+    // Start listening
+    int socket_fd = listen_on(port);
+    if (socket_fd < 0) {
+        fprintf(stderr, "[DATANODE] listen: %s\n", strerror(errno));
+        pthread_cancel(hb_thread);
+        return EXIT_FAILURE;
+    }
+
+    printf("Storage node listening on %d (%s) ...\n", port, dir);
+
+    // Accept requests from multiple clients
+    struct pollfd pfd = {
+        .fd = socket_fd,
+        .events = POLLIN,
+    };
+
+    while (!atomic_load(&meta_unreachable)) {
+        rc = poll(&pfd, 1, 1000);
+        if (rc < 0) {
+            if (errno == EINTR) {
+                continue;
+            }
+
+            fprintf(stderr, "[DATANODE] poll: %s\n", strerror(errno));
+            break;
+        }
+
+        if (rc == 0 || !(pfd.revents & POLLIN)) {
+            continue;
+        }
+
+        int client_fd = accept(socket_fd, NULL, NULL);
+        if (client_fd < 0) {
+            fprintf(stderr, "[DATANODE] accept: %s\n", strerror(errno));
+            continue;
+        }
+
+        Args* args = malloc(sizeof *args);
+        if (!args) {
+            close(client_fd);
+            continue;
+        }
+
+        args->fd  = client_fd;
+        args->dir = dir;
+
+        pthread_t thread;
+        int rc = pthread_create(&thread, NULL, connection_handler, args);
+        if (rc != 0) {
+            fprintf(stderr, "[DATANODE] pthread_create connection_handler: %s\n", strerror(rc));
+
+            free(args);
+            close(client_fd);
+            continue;
+        }
+
+        pthread_detach(thread);
+    }
+
+    printf("Storage node stopped listening\n");
+
+    close(socket_fd);
+    return EXIT_SUCCESS;
 }
 
-static void usage(const char* program)
+static void print_usage(const char* program)
 {
     printf("Usage: %s [-h METADATA_IP] [-p METADATA_PORT] <PORT> <STORAGE>\n", program);
 }
 
-void* connection_handler(void* arg)
+static int metadata_handshake(Node* md_node, uint16_t datanode_port)
 {
-    ClientArgs* c_args = (ClientArgs*)arg;
-    int fd    = c_args->fd;
-    char* dir = c_args->directory;
+    int client_fd = connect_to(md_node);
+    if (client_fd == -1) {
+        fprintf(stderr, "[DATANODE] ERR Host unreachable\n");
+        return -1;
+    }
+
+    char request[MAX_LINE_LEN], response[MAX_LINE_LEN];
+    snprintf(request, sizeof request, "NODE_ONLINE %hu", datanode_port);
+
+    int rc = send_line(client_fd, request);
+    if (rc != 0) {
+        fprintf(stderr, "[DATANODE] ERR Failed to send request\n");
+        close(client_fd);
+        return -1;
+    }
+
+    rc = recv_line(client_fd, response, MAX_LINE_LEN);
+    if (rc != 0) {
+        fprintf(stderr, "[DATANODE] ERR Failed to receive response\n");
+        close(client_fd);
+        return -1;
+    }
+
+    if (strncmp(response, "ERR", 3) == 0) {
+        fprintf(stderr, "[META ⬇] You are an unauthorized datanode\n");
+        close(client_fd);
+        return -1;
+    }
+
+    int node_id = -1;
+    if (sscanf(response, "NODE_ONLINE_OK %d", &node_id) != 1) {
+        fprintf(stderr, "[META ⬇] Invalid response: %s\n", response);
+        close(client_fd);
+        return -1;
+    }
+
+    close(client_fd);
+    return node_id;
+}
+
+static void* connection_handler(void* arg)
+{
+    Args* args = (Args*)arg;
+    int fd = args->fd;
+    const char* dir = args->dir;
 
     char   request[MAX_LINE_LEN];
     char   path[MAX_PATH_LEN];
@@ -127,7 +220,7 @@ void* connection_handler(void* arg)
     if (recv_line(fd, request, sizeof request) < 0)
         goto cleanup;
 
-    if (sscanf(request, "PUT %255s %zu", filename, &filesize) == 2 && valid_name(filename)) {
+    if (sscanf(request, "PUT %255s %zu", filename, &filesize) == 2 && is_valid_name(filename)) {
         snprintf(path, sizeof path, "%s/%s", dir, filename);
 
         int out = open(path, O_WRONLY | O_CREAT | O_TRUNC, 0644);
@@ -177,7 +270,7 @@ void* connection_handler(void* arg)
         goto cleanup;
     }
 
-    if (sscanf(request, "GET %255s", filename) == 1 && valid_name(filename)) {
+    if (sscanf(request, "GET %255s", filename) == 1 && is_valid_name(filename)) {
         snprintf(path, sizeof path, "%s/%s", dir, filename);
 
         int in = open(path, O_RDONLY);
@@ -224,7 +317,7 @@ void* connection_handler(void* arg)
         goto cleanup;
     }
 
-    if (sscanf(request, "DELETE %255s", filename) == 1 && valid_name(filename)) {
+    if (sscanf(request, "DELETE %255s", filename) == 1 && is_valid_name(filename)) {
         snprintf(path, sizeof path, "%s/%s", dir, filename);
 
         int rc = unlink(path);
@@ -239,100 +332,8 @@ void* connection_handler(void* arg)
 
     send_line(fd, "ERR bad-request");
 
-cleanup:
-    free(c_args);
-    free(dir);
+  cleanup:
+    free(args);
     close(fd);
     return NULL;
-}
-
-void* client_handler(void* arg)
-{
-    Datanode* node = (Datanode*)arg;
-
-    int socket_fd = listen_on(node->port);
-    if (socket_fd < 0) {
-        perror("listen");
-        return NULL;
-    }
-
-    printf("Storage node listening on %d (%s)\n", node->port, node->directory);
-
-    for (;;) {
-        int client_fd = accept(socket_fd, NULL, NULL);
-        if (client_fd < 0) {
-            perror("accept");
-            continue;
-        }
-
-        ClientArgs* c_args = malloc(sizeof *c_args);
-        if (!c_args) {
-            close(client_fd);
-            continue;
-        }
-
-        c_args->fd = client_fd;
-        c_args->directory = strdup(node->directory);
-
-        if (!c_args->directory) {
-            free(c_args);
-            close(client_fd);
-            continue;
-        }
-
-        pthread_t thread;
-        int rc = pthread_create(&thread, NULL, connection_handler, c_args);
-        if (rc != 0) {
-            fprintf(stderr, "[DATANODE] pthread_create: %s\n", strerror(rc));
-
-            free(c_args->directory);
-            free(c_args);
-            close(client_fd);
-            continue;
-        }
-
-        pthread_detach(thread);
-    }
-}
-
-static int register_with_metadata(Node* md_node, uint16_t datanode_port)
-{
-    int client_fd = connect_to(md_node);
-    if (client_fd == -1) {
-        fprintf(stderr, "[META] ERR host-unreachable\n");
-        return -1;
-    }
-
-    char request[MAX_LINE_LEN], response[MAX_LINE_LEN];
-    snprintf(request, sizeof request, "REGISTER %hu", datanode_port);
-
-    int rc = send_line(client_fd, request);
-    if (rc != 0) {
-        fprintf(stderr, "[META] ERR failed to send register request\n");
-        close(client_fd);
-        return -1;
-    }
-
-    rc = recv_line(client_fd, response, MAX_LINE_LEN);
-    if (rc != 0) {
-        fprintf(stderr, "[META] ERR failed to receive response\n");
-        close(client_fd);
-        return -1;
-    }
-
-    if (strncmp(response, "ERR", 3) == 0) {
-        fprintf(stderr, "[META] %s\n", response);
-        close(client_fd);
-        return -1;
-    }
-
-    int node_id = -1;
-    if (sscanf(response, "REGISTER_OK %d", &node_id) != 1) {
-        perror("[META] Invalid response");
-        close(client_fd);
-        return -1;
-    }
-
-    close(client_fd);
-    return node_id;
 }

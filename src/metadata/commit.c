@@ -4,6 +4,7 @@
 
 #include "darray.h"
 #include "database.h"
+#include "logger.h"
 #include "metadata.h"
 #include "net.h"
 
@@ -13,8 +14,8 @@ int metadata_commit(sqlite3 *db, int fd, char *request, UploadContext* upload)
     size_t filesize;
 
     if (sscanf(request, "COMMIT %255s %zu", filename, &filesize) != 2) {
-        fprintf(stderr, "[META] Invalid COMMIT request\n");
-        send_line(fd, "ERR invalid-request");
+        LOG_WARN(log_fp, "[META] Invalid request: %s", request);
+        send_line(fd, "ERR bad-request");
         return -1;
     }
 
@@ -57,7 +58,7 @@ int metadata_commit(sqlite3 *db, int fd, char *request, UploadContext* upload)
 
     arr_free(upload->locations);
     send_line(fd, "COMMIT_OK");
-    printf("[CLIENT ⬆] COMMIT_OK\n");
+    LOG_INFO(log_fp, "[CLIENT ⬆] COMMIT_OK");
 
     return 0;
 }

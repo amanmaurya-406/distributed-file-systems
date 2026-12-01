@@ -3,7 +3,7 @@ CC := gcc
 CPPFLAGS := -Iinclude
 CFLAGS := -std=c11 -Wall -Wextra -Wpedantic -MMD -MP
 LDFLAGS := 
-LDLIBS := -lsqlite3 -pthread
+LDLIBS := -lsqlite3 -pthread -lreadline
 
 ifdef DEBUG
 	CFLAGS += -O0 -DDEBUG -g -fsanitize=address -fno-omit-frame-pointer 
